@@ -15,7 +15,7 @@ variable "instance_type" {
 }
 
 variable "key_name" {
-  description = "EC2 Key Pair name (used for emergency SSH; prefer SSM Session Manager)"
+  description = "EC2 Key Pair name (leave empty to disable SSH; use SSM Session Manager instead)"
   type        = string
   default     = ""
 }
@@ -46,6 +46,12 @@ variable "target_group_arn" {
   type        = string
 }
 
+variable "health_check_grace_period" {
+  description = "Seconds after launch before ELB health checks count (allow app to fully boot)"
+  type        = number
+  default     = 300
+}
+
 variable "asg_min_size" {
   description = "Minimum number of EC2 instances"
   type        = number
@@ -64,13 +70,18 @@ variable "asg_desired_capacity" {
   default     = 1
 }
 
-variable "cpu_target_value" {
-  description = "Target CPU utilisation % for auto-scaling"
+variable "cpu_scale_out_threshold" {
+  description = "CPU % threshold to trigger scale-out (sustained 2 minutes)"
   type        = number
-  default     = 60
+  default     = 75
 }
 
-# Passed into user-data.sh
+variable "cpu_scale_in_threshold" {
+  description = "CPU % threshold to trigger scale-in (sustained 10 minutes — conservative)"
+  type        = number
+  default     = 30
+}
+
 variable "db_host" {
   description = "RDS endpoint passed to user-data"
   type        = string
@@ -87,7 +98,7 @@ variable "db_username" {
 }
 
 variable "db_password" {
-  description = "DB password passed to user-data (source from Secrets Manager)"
+  description = "DB password passed to user-data (source from Secrets Manager at call-site)"
   type        = string
   sensitive   = true
 }

@@ -4,116 +4,97 @@
 # ─────────────────────────────────────────────
 
 resource "aws_launch_template" "this" {
-  name            = "wishlist-lt"
-  image_id        = "ami-049d3af1db376071a"
-  instance_type   = "c6g.xlarge"
-  key_name        = "Wishlist-key"
-  
-  vpc_security_group_ids = ["sg-00c56b8bcfb045340"]
+  name_prefix   = "${var.project}-lt-"
+  image_id      = var.ami_id
+  instance_type = var.instance_type
+  key_name      = var.key_name != "" ? var.key_name : null
+
+  vpc_security_group_ids = [var.ec2_sg_id]
 
   iam_instance_profile {
-    name = "Wishlist-SSM-Profile"
+    name = var.instance_profile_name
   }
 
   metadata_options {
     http_endpoint               = "enabled"
-    http_tokens                 = "required"
+    http_tokens                 = "required"   # IMDSv2 only — prevents SSRF credential theft
     http_put_response_hop_limit = 1
     instance_metadata_tags      = "enabled"
   }
 
-  user_data = "IyEvYmluL2Jhc2gKc2V0IC1ldW8gcGlwZWZhaWwKCiMgLS0tIENPTkZJR1VSQVRJT04gLS0tCmV4cG9ydCBQQVRIPSIvdXNyL2xvY2FsL2JpbjokUEFUSCIKTE9HPSIvaG9tZS91YnVudHUvdXNlci1kYXRhLmxvZyIKQVBQX0RJUj0iL3Zhci93d3cvaHRtbC93aXNobGlzdC1jbHViIgpBRE1JTl9ESVI9Ii92YXIvd3d3L2h0bWwvYWRtaW4iClJFTU9URV9BRE1JTj0idWJ1bnR1QDE3Mi4zMS42OS4xMjU6L3Zhci93d3cvaHRtbC9hZG1pbi8iCk5PVF9SRUFEWV9GTEFHPSIkQVBQX0RJUi9zdG9yYWdlL25vdC1yZWFkeSIKCkFTR19OQU1FPSJ3aXNobGlzdC1hc2ciCkxJRkVDWUNMRV9IT09LX05BTUU9IkVDMl9JTlNUQU5DRV9MQVVOQ0hJTkciCgpleGVjID4+ICIkTE9HIiAyPiYxCmVjaG8gIiQoZGF0ZSk6IFVzZXItZGF0YSBzdGFydGVkIg=="
+  block_device_mappings {
+    device_name = "/dev/sda1"
+    ebs {
+      volume_size           = var.root_volume_size_gb
+      volume_type           = "gp3"
+      encrypted             = true
+      delete_on_termination = true
+    }
+  }
+
+  user_data = base64encode(templatefile("${path.module}/user-data.sh.tpl", {
+    db_host     = var.db_host
+    db_name     = var.db_name
+    db_username = var.db_username
+    db_password = var.db_password
+    app_env     = var.app_env
+    app_url     = var.app_url
+  }))
 
   tag_specifications {
     resource_type = "instance"
-    tags = {
-      "Project"     = "Wishlist"
-      "Environment" = "Production"
-      "Name"        = "Wishlist-Instance"
-    }
+    tags = merge(var.tags, { Name = "${var.project}-instance" })
   }
 
   tag_specifications {
     resource_type = "volume"
-    tags = {
-      "Project"     = "Wishlist"
-      "Environment" = "Production"
-      "Name"        = "Wishlist-Volume"
-    }
+    tags = merge(var.tags, { Name = "${var.project}-volume" })
   }
 
   lifecycle {
     create_before_destroy = true
-    ignore_changes        = [user_data, tag_specifications]
   }
 }
 
 resource "aws_autoscaling_group" "this" {
-  name                = "wishlist-asg"
+  name_prefix         = "${var.project}-asg-"
   vpc_zone_identifier = var.subnet_ids
   target_group_arns   = [var.target_group_arn]
-  health_check_type   = "EC2"
-  health_check_grace_period = 480
 
-  min_size         = 1
-  max_size         = 2
-  desired_capacity = 1
+  # ELB health checks — uses ALB health check results, not just EC2 status.
+  # An instance returning 500s is "unhealthy" and gets replaced.
+  health_check_type         = "ELB"
+  health_check_grace_period = var.health_check_grace_period
+
+  min_size         = var.asg_min_size
+  max_size         = var.asg_max_size
+  desired_capacity = var.asg_desired_capacity
 
   launch_template {
     id      = aws_launch_template.this.id
     version = "$Latest"
   }
 
+  # Conservative cooldown prevents scale-in oscillation under load
   default_cooldown = 360
 
   termination_policies = ["OldestLaunchTemplate", "OldestInstance"]
 
-  tag {
-    key                 = "Component"
-    value               = "Webserver"
-    propagate_at_launch = true
+  # Rolling instance refresh on launch template update
+  instance_refresh {
+    strategy = "Rolling"
+    preferences {
+      min_healthy_percentage = 50
+    }
   }
 
-  tag {
-    key                 = "CostCenter"
-    value               = "Wishlist-Production"
-    propagate_at_launch = true
-  }
-
-  tag {
-    key                 = "Environment"
-    value               = "Production"
-    propagate_at_launch = true
-  }
-
-  tag {
-    key                 = "Name"
-    value               = "Wishlist"
-    propagate_at_launch = true
-  }
-
-  tag {
-    key                 = "Owner"
-    value               = "DevOps"
-    propagate_at_launch = true
-  }
-
-  tag {
-    key                 = "Project"
-    value               = "Wishlist"
-    propagate_at_launch = true
-  }
-
-  tag {
-    key                 = "Service"
-    value               = "Wishlist-web"
-    propagate_at_launch = true
-  }
-
-  tag {
-    key                 = "Tier"
-    value               = "Frontend"
-    propagate_at_launch = true
+  dynamic "tag" {
+    for_each = merge(var.tags, { Name = var.project })
+    content {
+      key                 = tag.key
+      value               = tag.value
+      propagate_at_launch = true
+    }
   }
 
   lifecycle {
@@ -121,20 +102,56 @@ resource "aws_autoscaling_group" "this" {
   }
 }
 
-# Scale-out policy
+# ── Scale-out: CPU > threshold for 2 periods ───
 resource "aws_autoscaling_policy" "scale_out" {
-  name                   = "wishlist-scale-out-cpu-80"
+  name                   = "${var.project}-scale-out"
   autoscaling_group_name = aws_autoscaling_group.this.name
   adjustment_type        = "ChangeInCapacity"
   scaling_adjustment     = 1
-  cooldown               = 600
+  cooldown               = 300
 }
 
-# Scale-in policy
+resource "aws_cloudwatch_metric_alarm" "cpu_high" {
+  alarm_name          = "${var.project}-cpu-high"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/EC2"
+  period              = 60
+  statistic           = "Average"
+  threshold           = var.cpu_scale_out_threshold
+  alarm_actions       = [aws_autoscaling_policy.scale_out.arn]
+
+  dimensions = {
+    AutoScalingGroupName = aws_autoscaling_group.this.name
+  }
+
+  tags = var.tags
+}
+
+# ── Scale-in: CPU < threshold for 10 periods (conservative) ───
 resource "aws_autoscaling_policy" "scale_in" {
-  name                   = "wishlist-scale-in-cpu-45"
+  name                   = "${var.project}-scale-in"
   autoscaling_group_name = aws_autoscaling_group.this.name
   adjustment_type        = "ChangeInCapacity"
   scaling_adjustment     = -1
-  cooldown               = 600
+  cooldown               = 600  # 10 min — prevents oscillation
+}
+
+resource "aws_cloudwatch_metric_alarm" "cpu_low" {
+  alarm_name          = "${var.project}-cpu-low"
+  comparison_operator = "LessThanThreshold"
+  evaluation_periods  = 10
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/EC2"
+  period              = 60
+  statistic           = "Average"
+  threshold           = var.cpu_scale_in_threshold
+  alarm_actions       = [aws_autoscaling_policy.scale_in.arn]
+
+  dimensions = {
+    AutoScalingGroupName = aws_autoscaling_group.this.name
+  }
+
+  tags = var.tags
 }

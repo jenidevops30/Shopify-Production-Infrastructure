@@ -15,9 +15,19 @@ terraform {
     }
   }
 
-  # ── Local state for now (create S3 bucket for remote state later) ──
-  backend "local" {
-    path = "terraform.tfstate"
+  # Remote state — S3 backend with DynamoDB lock
+  # Create bucket + table before first apply:
+  #   aws s3api create-bucket --bucket <your-tfstate-bucket> --region <region>
+  #   aws dynamodb create-table --table-name terraform-locks \
+  #     --attribute-definitions AttributeName=LockID,AttributeType=S \
+  #     --key-schema AttributeName=LockID,KeyType=HASH \
+  #     --billing-mode PAY_PER_REQUEST
+  backend "s3" {
+    bucket         = "your-tfstate-bucket"   # Replace before use
+    key            = "wishlist/prod/terraform.tfstate"
+    region         = "ap-south-1"
+    dynamodb_table = "terraform-locks"
+    encrypt        = true
   }
 }
 
@@ -51,9 +61,9 @@ module "networking" {
 module "iam" {
   source = "../../modules/iam"
 
-  project        = "Wishlist"
-  db_secret_arn  = var.db_secret_arn
-  tags           = local.common_tags
+  project       = "Wishlist"
+  db_secret_arn = var.db_secret_arn
+  tags          = local.common_tags
 }
 
 # ── Database ───────────────────────────────────
@@ -68,7 +78,7 @@ module "database" {
   max_allocated_storage = var.db_max_allocated_storage
   db_name               = var.db_name
   db_username           = var.db_username
-  db_password           = var.db_password  # Pass via TF_VAR_db_password
+  db_password           = var.db_password # Pass via TF_VAR_db_password
   backup_retention_days = 14
   deletion_protection   = true
   skip_final_snapshot   = false
@@ -95,23 +105,25 @@ module "alb" {
 module "compute" {
   source = "../../modules/compute"
 
-  project               = "Wishlist"
-  ami_id                = var.ami_id
-  instance_type         = var.instance_type
-  key_name              = var.key_name
-  ec2_sg_id             = module.networking.ec2_sg_id
-  instance_profile_name = module.iam.instance_profile_name
-  subnet_ids            = module.networking.subnet_ids
-  target_group_arn      = module.alb.target_group_arn
-  asg_min_size          = 1
-  asg_max_size          = 2
-  asg_desired_capacity  = 1
-  cpu_target_value      = 75
-  db_host               = module.database.address
-  db_name               = var.db_name
-  db_username           = var.db_username
-  db_password           = var.db_password
-  app_env               = "production"
-  app_url               = var.app_url
-  tags                  = local.common_tags
+  project                  = "Wishlist"
+  ami_id                   = var.ami_id
+  instance_type            = var.instance_type
+  key_name                 = var.key_name
+  ec2_sg_id                = module.networking.ec2_sg_id
+  instance_profile_name    = module.iam.instance_profile_name
+  subnet_ids               = module.networking.subnet_ids
+  target_group_arn         = module.alb.target_group_arn
+  health_check_grace_period = 300
+  asg_min_size             = 1
+  asg_max_size             = 4
+  asg_desired_capacity     = 2
+  cpu_scale_out_threshold  = 75
+  cpu_scale_in_threshold   = 30
+  db_host                  = module.database.address
+  db_name                  = var.db_name
+  db_username              = var.db_username
+  db_password              = var.db_password
+  app_env                  = "production"
+  app_url                  = var.app_url
+  tags                     = local.common_tags
 }
