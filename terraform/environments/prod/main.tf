@@ -52,9 +52,12 @@ locals {
 module "networking" {
   source = "../../modules/networking"
 
-  project          = "Wishlist"
-  allowed_ssh_cidr = var.allowed_ssh_cidr
-  tags             = local.common_tags
+  project             = "Wishlist"
+  create_vpc          = true          # Greenfield: creates VPC, subnets, IGW, NAT, route tables
+  vpc_cidr            = "10.0.0.0/16"
+  nat_gateway_per_az  = true          # HA NAT: one per AZ for prod
+  allowed_ssh_cidr    = var.allowed_ssh_cidr
+  tags                = local.common_tags
 }
 
 # ── IAM ────────────────────────────────────────
@@ -71,7 +74,7 @@ module "database" {
   source = "../../modules/database"
 
   project               = "Wishlist"
-  subnet_ids            = module.networking.subnet_ids
+  subnet_ids            = module.networking.db_subnet_ids  # Isolated DB subnet tier
   rds_sg_id             = module.networking.rds_sg_id
   instance_class        = var.db_instance_class
   allocated_storage     = var.db_allocated_storage
@@ -92,7 +95,7 @@ module "alb" {
 
   project                    = "Wishlist"
   vpc_id                     = module.networking.vpc_id
-  subnet_ids                 = module.networking.subnet_ids
+  subnet_ids                 = module.networking.public_subnet_ids  # ALB lives in public subnets
   alb_sg_id                  = module.networking.alb_sg_id
   certificate_arn            = var.certificate_arn
   enable_deletion_protection = true
