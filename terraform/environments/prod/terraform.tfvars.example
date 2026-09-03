@@ -1,0 +1,27 @@
+aws_region = "us-east-1"
+project    = "Wishlist"
+
+# Graviton3 ARM64 AMI — update to latest Ubuntu 24.04 arm64 for your region
+ami_id        = "ami-047dcb8ef6976b6b6"
+instance_type = "c6g.xlarge"
+key_name      = "Wishlist-prod-key"
+
+# Lock SSH down to VPN/bastion
+ssh_allowed_cidrs = ["10.0.0.0/8"]
+
+# RDS
+db_instance_class        = "db.t4g.medium"
+db_allocated_storage     = 200
+db_max_allocated_storage = 500
+db_name                  = "Wishlist"
+db_username              = "Wishlist_app"
+db_password              = "CHANGE_ME"   # Use AWS Secrets Manager in production
+
+# App
+app_key    = "base64:CHANGE_ME"
+app_url    = "https://Wishlist.example.com"
+app_branch = "main"
+
+# HTTPS
+certificate_arn        = "arn:aws:acm:us-east-1:123456789012:certificate/CHANGE_ME"
+alb_access_logs_bucket = ""

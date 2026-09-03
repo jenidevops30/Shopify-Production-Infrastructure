@@ -1,0 +1,7 @@
+aws_region       = "us-east-1"
+ami_id           = "ami-047dcb8ef6976b6b6"
+allowed_ssh_cidr = "0.0.0.0/0"   # Dev only — lock down in staging/prod
+db_name          = "Wishlist_dev"
+db_username      = "admin"
+# db_password — export TF_VAR_db_password
+app_url          = ""  # Will be set dynamically from ALB DNS

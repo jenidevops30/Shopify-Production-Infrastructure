@@ -1,0 +1,11 @@
+aws_region       = "us-east-1"
+ami_id           = "ami-047dcb8ef6976b6b6"
+instance_type    = "c6g.large"
+allowed_ssh_cidr = "10.0.0.0/8"
+db_instance_class        = "db.t4g.small"
+db_allocated_storage     = 50
+db_max_allocated_storage = 100
+db_name          = "Wishlist_staging"
+db_username      = "admin"
+# db_password — export TF_VAR_db_password
+app_url          = "https://staging.Wishlist.webcontrive.com"

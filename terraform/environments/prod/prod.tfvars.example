@@ -1,0 +1,20 @@
+# Copy to prod.tfvars and fill in real values.
+# NEVER commit prod.tfvars — add it to .gitignore
+
+aws_region   = "us-east-1"
+ami_id       = "ami-047dcb8ef6976b6b6"   # Ubuntu 22.04 ARM64 (Graviton)
+instance_type = "c6g.xlarge"
+key_name     = ""                         # Leave empty; use SSM Session Manager
+
+allowed_ssh_cidr = "10.0.0.0/8"          # VPN/office CIDR only
+
+db_instance_class        = "db.t4g.medium"
+db_allocated_storage     = 200
+db_max_allocated_storage = 500
+db_name                  = "Wishlist"
+db_username              = "admin"
+# db_password — export TF_VAR_db_password in your shell, never put it here
+
+certificate_arn  = "arn:aws:acm:us-east-1:123456789012:certificate/..."
+alb_logs_bucket  = "Wishlist-alb-logs-prod"
+app_url          = "https://Wishlist.webcontrive.com"

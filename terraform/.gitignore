@@ -1,0 +1,29 @@
+# Terraform state — must live in S3, never in git
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+
+# Local override files
+*.tfvars
+!*.tfvars.example
+
+# Terraform working directories
+.terraform/
+.terraform.lock.hcl
+
+# Crash log
+crash.log
+crash.*.log
+
+# Sensitive output
+*.pem
+*.key
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# IDE
+.idea/
+.vscode/
+*.swp
