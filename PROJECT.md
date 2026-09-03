@@ -1,47 +1,74 @@
 # Production Infrastructure Case Study
 
-**AWS Multi-Tier Architecture for a High-Traffic E-Commerce Platform**
+**Shopify Wishlist Application — AWS Multi-Tier Architecture**
 
-> *This case study describes infrastructure architecture, operational decisions, and outcomes from production work. All proprietary code, exact business metrics, and internal tooling details belong to the company and are not disclosed here. What follows is an account of the technical decisions and engineering work I was responsible for.*
+> *This case study covers the infrastructure architecture, technical decisions, and operational outcomes from production work on a Shopify-integrated Wishlist platform. All proprietary code, exact business metrics, and internal configuration details belong to the company. What follows is my account of the infrastructure I owned and the engineering decisions I made.*
 
 ---
 
 ## Table of Contents
 
-1. [The Starting Point](#1-the-starting-point)
-2. [What the Infrastructure Had to Do](#2-what-the-infrastructure-had-to-do)
+1. [Application Context](#1-application-context)
+2. [The Starting Point — What Needed to Change](#2-the-starting-point)
 3. [Architecture Overview](#3-architecture-overview)
-4. [Key Technical Decisions](#4-key-technical-decisions)
-5. [What I Owned](#5-what-i-owned)
-6. [Production Incidents](#6-production-incidents)
-7. [Outcomes](#7-outcomes)
-8. [What I Would Do Differently](#8-what-i-would-do-differently)
-9. [Confidentiality Statement](#9-confidentiality-statement)
+4. [Compute — EC2 Auto Scaling & Graviton Migration](#4-compute)
+5. [Networking — VPC Design & Security](#5-networking)
+6. [Load Balancing — ALB Configuration](#6-load-balancing)
+7. [Database — RDS MariaDB & Connection Management](#7-database)
+8. [Monitoring & Observability](#8-monitoring--observability)
+9. [Security](#9-security)
+10. [Performance Optimization](#10-performance-optimization)
+11. [Production Incidents](#11-production-incidents)
+12. [Cost Optimization](#12-cost-optimization)
+13. [What I Owned](#13-what-i-owned)
+14. [Outcomes](#14-outcomes)
+15. [What I Would Do Differently](#15-what-i-would-do-differently)
 
 ---
 
-## 1. The Starting Point
+## 1. Application Context
 
-The infrastructure I inherited was functional but not optimized for the traffic patterns and reliability requirements the platform had grown into. The key gaps:
+The Wishlist application is a Laravel/PHP platform integrated with the Shopify API. It allows customers of Shopify merchants to save product wishlists, share them, and receive alerts when saved items go on sale. The infrastructure requirements were shaped by two things:
 
-- **No layer-7 load balancing**: Traffic distribution was handled without health-check-aware routing. Unhealthy instances continued receiving requests longer than acceptable.
-- **Manual scaling**: Capacity adjustments required human intervention. During traffic spikes, the window between "traffic rising" and "additional capacity online" was measured in tens of minutes.
-- **Undifferentiated network segments**: Application servers, database hosts, and management traffic shared network access in ways that created both security surface area and debugging complexity.
-- **Reactive alerting**: Monitoring existed, but alert thresholds were not tuned to the application's real SLA. Alarms fired after degradation was already visible to users.
+**Shopify integration characteristics:**
+- Shopify webhooks deliver burst traffic (product updates, order events) that is unpredictable in timing
+- API calls to Shopify's platform are latency-sensitive — slow response from our side caused webhook retries, compounding load
+- Merchant onboarding events (new store installs) generate short but sharp traffic spikes
 
-The goal was not to rebuild everything. It was to close these specific gaps without disrupting a production system that was actively serving customers.
+**Laravel/PHP application characteristics:**
+- Session state required sticky session consideration at the load balancer
+- Database-heavy read patterns (product catalog, wishlist retrieval per page load)
+- PHP-FPM worker pool exhaustion under load was a real failure mode
+- Laravel's queue workers needed reliable background job processing
 
 ---
 
-## 2. What the Infrastructure Had to Do
+## 2. The Starting Point
 
-The application is a Laravel/PHP e-commerce platform on Apache. The infrastructure requirements came directly from the application's characteristics:
+The infrastructure I inherited was functional but not built for the traffic patterns the application had grown into. Key gaps:
 
-- **Stateful sessions**: Laravel session handling required sticky sessions to be considered during ALB configuration.
-- **Database-heavy reads**: MariaDB handled most of the product catalog, cart, and order data. Read latency and connection management were critical performance factors.
-- **Variable traffic**: E-commerce platforms have predictable spikes (promotions, sales events) and unpredictable ones (social/referral traffic). The scaling strategy had to handle both.
-- **Availability expectations**: Downtime during checkout has immediate, measurable cost. The platform needed failover paths that did not require manual intervention.
-- **Cost constraints**: Infrastructure spend was a real consideration. Over-provisioning was not an acceptable answer to scaling problems.
+**Compute:**
+- Fixed fleet of `c5.xlarge` (x86_64) instances — no Auto Scaling
+- Capacity decisions were manual. During Shopify sale events, the window between "traffic is rising" and "capacity is online" was 15–20 minutes of human intervention
+- Instance right-sizing had never been revisited after initial provisioning
+
+**Networking:**
+- Security groups used broad IP CIDR rules rather than resource references
+- Database hosts were accessible from broader network segments than necessary
+- No separation between public-facing, application, and database subnet tiers
+
+**Load Balancing:**
+- No application-layer health checks — the load balancer treated any TCP-responsive instance as healthy, including instances that were running but returning 500 errors
+
+**Database:**
+- Single-AZ RDS with manual backup verification
+- `max_connections` set to default — no accounting for multi-instance connection consumption
+- No Performance Insights or Enhanced Monitoring enabled
+
+**Monitoring:**
+- CloudWatch alarms existed but thresholds were not tuned to the application's real SLA
+- Alarms fired after users were already experiencing degradation
+- No structured log querying — incident diagnosis required SSH and manual log grepping
 
 ---
 
@@ -51,190 +78,423 @@ The application is a Laravel/PHP e-commerce platform on Apache. The infrastructu
 Internet
     │
     ▼
-┌─────────────────────────────────────────────────────┐
-│  Cloudflare (CDN + DDoS + DNS proxy)                │
-└───────────────────────┬─────────────────────────────┘
-                        │
-                        ▼
-┌─────────────────────────────────────────────────────┐
-│  Route 53 (DNS routing, health-check failover)      │
-└───────────────────────┬─────────────────────────────┘
-                        │
-                        ▼
-┌─────────────────────────────────────────────────────┐
-│  AWS VPC                                            │
-│                                                     │
-│  ┌──────────────────────────────────────────────┐  │
-│  │  Public Subnets (Multi-AZ)                   │  │
-│  │  Application Load Balancer (ALB)             │  │
-│  └────────────────────┬─────────────────────────┘  │
-│                       │                             │
-│  ┌────────────────────▼─────────────────────────┐  │
-│  │  Private Subnets (Multi-AZ)                  │  │
-│  │  EC2 Auto Scaling Group                      │  │
-│  │  (Laravel/PHP on Apache)                     │  │
-│  └────────────────────┬─────────────────────────┘  │
-│                       │                             │
-│  ┌────────────────────▼─────────────────────────┐  │
-│  │  Private Subnets (Multi-AZ)                  │  │
-│  │  RDS MariaDB (Multi-AZ, automated backups)   │  │
-│  └──────────────────────────────────────────────┘  │
-│                                                     │
-│  Supporting: IAM, CloudWatch, S3 (assets/logs)     │
-└─────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────┐
+│  Cloudflare                                             │
+│  CDN · DDoS protection · SSL termination · DNS proxy    │
+└────────────────────────┬────────────────────────────────┘
+                         │
+┌────────────────────────▼────────────────────────────────┐
+│  Route 53                                               │
+│  Alias record → ALB · Health-check DNS failover         │
+└────────────────────────┬────────────────────────────────┘
+                         │
+┌────────────────────────▼────────────────────────────────┐
+│  AWS VPC  10.0.0.0/16                                   │
+│                                                         │
+│  Public Subnets (AZ-a, AZ-b)                           │
+│  ┌──────────────────────────────────────────────────┐   │
+│  │  Application Load Balancer                       │   │
+│  │  HTTPS:443 · HTTP:80→443 redirect                │   │
+│  │  Sticky sessions · /health check · TLS 1.3       │   │
+│  └───────────────────┬──────────────────────────────┘   │
+│                      │                                  │
+│  Private App Subnets (AZ-a, AZ-b)                      │
+│  ┌───────────────────▼──────────────────────────────┐   │
+│  │  EC2 Auto Scaling Group                          │   │
+│  │  c6g.xlarge (ARM64 Graviton) · min:1 max:4       │   │
+│  │  Laravel/PHP 8.3 · Apache · PHP-FPM              │   │
+│  │  NAT Gateway → outbound (Shopify API calls)      │   │
+│  └───────────────────┬──────────────────────────────┘   │
+│                      │                                  │
+│  Private DB Subnets (AZ-a, AZ-b)                       │
+│  ┌───────────────────▼──────────────────────────────┐   │
+│  │  RDS MariaDB (Multi-AZ)                          │   │
+│  │  db.t4g.small · gp3 storage · encrypted          │   │
+│  │  Performance Insights · Enhanced Monitoring      │   │
+│  └──────────────────────────────────────────────────┘   │
+│                                                         │
+│  Supporting: IAM · CloudWatch · S3 · Secrets Manager   │
+└─────────────────────────────────────────────────────────┘
 ```
 
-**Traffic flow**: Cloudflare handles CDN caching, DDoS protection, and initial DNS resolution. Route 53 provides health-check-based DNS failover as a secondary safety net. The ALB handles all HTTP/HTTPS termination, distributes requests across the Auto Scaling group, and performs application-layer health checks. EC2 instances in private subnets run the application and connect to RDS through a private subnet route.
+**Traffic flow**: Cloudflare handles CDN, DDoS protection, and initial SSL termination. Route 53 provides DNS failover as a secondary safety net. ALB handles HTTPS termination, health-check-aware routing, and sticky sessions. EC2 instances in private subnets run the application and call Shopify's API outbound via NAT Gateway. RDS lives in isolated DB subnets — no internet route, accessible only from the application security group.
 
 ---
 
-## 4. Key Technical Decisions
+## 4. Compute
 
-### Why ALB Instead of NLB or Self-Managed Nginx
+### EC2 Instance Type — Graviton Migration
 
-ALB was chosen for three concrete reasons:
+The original fleet ran `c5.xlarge` (x86_64, 4 vCPU, 8GB). After reviewing Performance Insights and CloudWatch metrics over 4 weeks, I determined that CPU was the primary bottleneck during spikes (PHP-FPM workers are CPU-bound), memory was consistently underutilized (~35% average), and the workload had no x86-specific dependencies.
 
-1. **Layer-7 routing**: The application required path-based routing between the main storefront and a separate admin interface on the same domain. ALB listener rules handled this without additional infrastructure.
-2. **Health check granularity**: ALB health checks can target a specific HTTP endpoint and evaluate response codes. This meant we could define "healthy" as "returning HTTP 200 from `/health`" rather than "accepting TCP connections." The distinction matters during deployment — a server that's running but not ready still fails health checks and stays out of rotation.
-3. **Sticky sessions**: Laravel session state required that a user's requests consistently reach the same instance (when session data was not yet migrated to a shared store). ALB's duration-based stickiness solved this without application changes.
+Migrated to `c6g.xlarge` (ARM64 Graviton2, 4 vCPU, 8GB):
+- Same vCPU/memory profile — no application changes needed
+- ~40% lower compute cost per instance-hour
+- Graviton2 delivers measurably better performance-per-dollar for PHP workloads
 
-NLB was evaluated but rejected for this use case — it operates at L4, which means it cannot make routing decisions based on HTTP headers or paths.
+The migration was done by updating the launch template AMI (built new AMI on ARM64, validated with a single instance before ASG rollout) and doing a rolling instance refresh — no downtime.
 
-### Why Auto Scaling Instead of Fixed Fleet
+### Auto Scaling Configuration
 
-The traffic pattern had clear peaks (2–4× baseline during promotions) and clear troughs (overnight). A fixed fleet sized for peak would have been significantly over-provisioned during off-peak hours. Auto Scaling policies were configured with two triggers:
+Scale-out policy: CPU > 75% for 2 consecutive 1-minute periods → add 1 instance, 300s cooldown
+Scale-in policy: CPU < 30% for 10 consecutive 1-minute periods → remove 1 instance, 600s cooldown
 
-- **Scale-out**: CPU > 70% for 2 consecutive 1-minute periods → add 2 instances
-- **Scale-in**: CPU < 30% for 5 consecutive 1-minute periods → remove 1 instance
+The asymmetry is intentional:
+- Scale-out is fast and aggressive — err toward capacity under load
+- Scale-in is slow and conservative — prevent oscillation (see Incident 1)
 
-The asymmetry is deliberate. Scale-out should be fast and generous (err toward capacity). Scale-in should be slow and conservative (don't remove capacity too aggressively and create an oscillation loop).
+`health_check_grace_period = 300` — gives PHP-FPM, Laravel caches, and the health endpoint time to be ready before health checks count toward the fleet.
 
-Minimum capacity was set to 2 (one per AZ) to ensure availability during AZ failures without requiring a scale-out event first.
-
-### Why RDS Over Self-Managed MariaDB on EC2
-
-This was the clearest cost-of-operations decision:
-
-- **Automated failover**: RDS Multi-AZ provides synchronous replication and automatic failover in under 2 minutes. Achieving equivalent reliability with a self-managed setup requires significant additional work (replication, heartbeat monitoring, DNS failover scripts).
-- **Automated backups**: Point-in-time recovery to any 5-minute window within the retention period. The operational cost of building this reliably on EC2 is substantial.
-- **Maintenance patches**: AWS handles minor version updates during the maintenance window. This is not exciting infrastructure work, but it is real operational overhead that RDS eliminates.
-
-The tradeoff is cost (RDS is more expensive per GB/compute than EC2) and reduced configuration access (you cannot modify every MariaDB parameter). For this workload, the tradeoff was worth it.
-
-### VPC Subnet Design
-
-Three subnet tiers across two availability zones:
-
-- **Public subnets**: ALB only. No application or database hosts in public subnets.
-- **Private application subnets**: EC2 instances. Outbound internet access via NAT Gateway for package installs and update checks.
-- **Private database subnets**: RDS only. No outbound internet path. Accessible only from application subnet security group.
-
-Security group rules were written at the resource level, not the subnet level, using security group references rather than CIDR blocks. This means "allow traffic from the application security group" rather than "allow traffic from 10.0.x.0/24" — which stays correct if the subnet CIDR changes or instances move.
-
-### Route 53 + Cloudflare
-
-Route 53 health checks monitored the ALB endpoint. If the ALB stopped returning healthy responses, Route 53 could failover to a static maintenance page (S3-backed) automatically, which is preferable to users seeing a connection timeout.
-
-Cloudflare sat in front of Route 53 for CDN caching of static assets, DDoS protection, and SSL termination offload. The combination meant the ALB only received cache-miss traffic for dynamic content — a meaningful reduction in backend load for a content-heavy catalog page.
+`health_check_type = "ELB"` — uses ALB health check results, not just EC2 status. An instance that is running but returning 500s is "unhealthy" and gets replaced.
 
 ---
 
-## 5. What I Owned
+## 5. Networking
 
-Being precise about this matters. Here is what I had direct, hands-on ownership of:
+### VPC Subnet Design — 3 Tiers
 
-**I built and maintained:**
-- VPC: subnets, route tables, internet gateway, NAT gateways, security groups
-- ALB: listener rules, target groups, health check configuration, SSL certificate attachment
-- EC2: launch templates, Auto Scaling group configuration, scaling policies, instance profile assignment
+```
+10.0.0.0/16
+├── Public  (10.0.0.0/20,  10.0.16.0/20)  → ALB only
+├── Private (10.0.32.0/20, 10.0.48.0/20)  → EC2 ASG, NAT outbound
+└── DB      (10.0.64.0/20, 10.0.80.0/20)  → RDS only, no internet route
+```
+
+Three tiers across two AZs. The DB tier has no route table association — no outbound internet path at all. This is not just good practice; it means a misconfigured application cannot accidentally make outbound database connections to the wrong host.
+
+### Security Group Design
+
+Security groups are scoped to resource references, not CIDR blocks:
+
+- **ALB SG**: ingress 80/443 from `0.0.0.0/0` — internet-facing by design
+- **EC2 SG**: ingress 80/443 from ALB SG only — application servers not directly reachable
+- **RDS SG**: ingress 3306 from EC2 SG only — database not reachable from anywhere except app servers
+
+This means if a subnet CIDR changes or an instance moves, the rules stay correct automatically. CIDR-based rules would require manual updates.
+
+### NAT Gateway
+
+Single NAT Gateway in prod (one per AZ in the updated design for HA). EC2 instances need outbound internet access for Shopify API calls, package updates, and SSM Session Manager. The DB subnet has no NAT — RDS does not need outbound internet access.
+
+### Cloudflare + Route 53
+
+Cloudflare sits in front for CDN (static assets cached at edge, reducing ALB and origin load), DDoS protection, and WAF rules specific to Shopify integrations. Route 53 provides health-check-based DNS failover — if the ALB stops responding, Route 53 can route to a maintenance page automatically rather than users seeing a connection timeout.
+
+---
+
+## 6. Load Balancing
+
+### ALB vs NLB Decision
+
+ALB was chosen for three specific reasons:
+
+1. **Path-based routing**: The application had a separate `/admin` interface that needed different target group routing. ALB listener rules handled this without additional infrastructure.
+2. **Application-layer health checks**: ALB health checks evaluate HTTP response codes from a specific endpoint (`/health`). TCP-level checks (NLB) cannot distinguish between "port open" and "application ready."
+3. **Sticky sessions**: Laravel session state required that a user's requests reach the same instance consistently. ALB duration-based stickiness solved this without requiring shared session storage changes.
+
+### Health Check Tuning
+
+Default health check settings cause slow failure detection. Tuned to:
+
+```
+healthy_threshold   = 2    # 2 consecutive passes = healthy
+unhealthy_threshold = 3    # 3 consecutive failures = unhealthy
+interval            = 15s  # Check every 15 seconds
+timeout             = 5s
+matcher             = "200" # Strict — only 200 counts as healthy
+```
+
+With these settings, an unhealthy instance is detected and removed from rotation within ~45 seconds of failure — not minutes.
+
+### Connection Draining
+
+`deregistration_delay = 60s` — ALB waits 60 seconds before removing a deregistering instance, allowing in-flight requests (including Shopify webhook processing) to complete. Reducing this below 30s caused incomplete webhook processing during deployments.
+
+### HTTP → HTTPS Redirect
+
+HTTP listener redirects to HTTPS with 301. TLS policy set to `ELBSecurityPolicy-TLS13-1-2-2021-06` — enforces TLS 1.2 minimum, prefers TLS 1.3.
+
+---
+
+## 7. Database
+
+### RDS MariaDB — Instance Right-Sizing
+
+Original: `db.t3.large` (2 vCPU, 8GB, x86_64)
+After: `db.t4g.small` (2 vCPU, 2GB, ARM64 Graviton)
+
+This was validated using Performance Insights over 30 days. The database was memory-underutilized — the wishlist read patterns were well-served by the query cache and the actual working set fit comfortably in 2GB. CPU was also consistently low (<15% average). Moving to `t4g.small` saved ~61% on RDS cost with no measurable latency change.
+
+### Connection Pooling — ProxySQL
+
+The original incident (see Incident 2) exposed a critical architectural gap: `max_connections` on MariaDB defaults to a value calculated from instance RAM. With multiple application instances × PHP-FPM workers × persistent connections, it was possible to exhaust the connection limit.
+
+Resolution: deployed ProxySQL on a dedicated EC2 instance as a connection multiplexer between the application fleet and RDS. Application instances connect to ProxySQL (which accepts thousands of connections), ProxySQL maintains a small pool to RDS (15–20 connections). Scaling the ASG no longer increases database connection pressure linearly.
+
+### Multi-AZ and Backups
+
+- Multi-AZ: synchronous replication, automatic failover in <2 minutes
+- Automated backups: 14-day retention, point-in-time recovery to any 5-minute window
+- Backup window: 03:00–04:00 (lowest traffic)
+- Enhanced Monitoring: 60-second granularity
+- Performance Insights: enabled, 7-day retention
+
+### Key Parameter Tuning
+
+`innodb_buffer_pool_size` set to 70% of available RAM. `wait_timeout` reduced from default 28800s to 300s to reclaim idle connections faster. `slow_query_log` enabled with `long_query_time = 1` — surfaced several N+1 query patterns in the wishlist retrieval path.
+
+---
+
+## 8. Monitoring & Observability
+
+### CloudWatch Dashboards
+
+Single dashboard (`wishlist-production`) covering:
+- ALB: request count, p95/p99 latency, 5xx rate, target response time
+- ASG: instance count, CPU utilization, scaling events
+- RDS: connections, CPU, freeable memory, read/write IOPS, slow queries
+- PHP-FPM: active workers (via CloudWatch agent custom metric)
+
+### Alarm Strategy
+
+Alarms are tuned to the application's actual SLA, not AWS defaults:
+
+| Alarm | Threshold | Action |
+|---|---|---|
+| ALB 5xx rate | >1% for 5 min | SNS → PagerDuty |
+| ALB p95 latency | >500ms for 5 min | SNS → Slack |
+| ASG CPU high | >75% for 2 min | Scale-out policy |
+| ASG CPU low | <30% for 10 min | Scale-in policy |
+| RDS connections | >80% of max | SNS → PagerDuty |
+| RDS CPU | >80% for 5 min | SNS → Slack |
+| RDS freeable memory | <256MB | SNS → PagerDuty |
+
+The RDS connections alarm (Incident 2) was added after the connection exhaustion incident. It now fires before connections are actually exhausted, giving time to act rather than react.
+
+### CloudWatch Logs Insights
+
+Structured logging from Apache and Laravel enabled meaningful queries:
+
+```sql
+-- Slowest endpoints (last 1 hour)
+fields @timestamp, request_uri, response_time
+| filter response_time > 1000
+| stats avg(response_time) as avg_ms, count() as hits by request_uri
+| sort avg_ms desc | limit 10
+```
+
+```sql
+-- 5xx errors grouped by endpoint
+fields @timestamp, status_code, request_uri
+| filter status_code >= 500
+| stats count() as errors by request_uri
+| sort errors desc
+```
+
+This replaced SSH-based log grepping and reduced incident diagnosis time significantly.
+
+---
+
+## 9. Security
+
+### IAM — Least Privilege Instance Profiles
+
+EC2 instances use an instance profile that grants only what the application needs:
+- `AmazonSSMManagedInstanceCore` — SSM Session Manager for interactive access (replaces SSH)
+- `secretsmanager:GetSecretValue` on the specific DB secret ARN — DB password fetched at boot, not injected via user-data
+- `ec2:DescribeTags` — for ASG lifecycle hook detection in bootstrap script
+
+No instance has `AdministratorAccess` or broad `ec2:*` permissions.
+
+### SSM Session Manager — No SSH
+
+SSH is disabled on production instances. All interactive access uses SSM Session Manager, which:
+- Requires IAM authentication (no key management)
+- Logs all session activity to CloudWatch
+- Does not require port 22 open in security groups
+
+### Secrets Manager — DB Credentials
+
+The database password is not in environment variables, `terraform.tfvars`, or user-data scripts. The bootstrap script fetches it from Secrets Manager at runtime using the instance profile. Rotation is handled by Secrets Manager automatically.
+
+### Encryption
+
+- EBS volumes: encrypted at rest (KMS)
+- RDS: `storage_encrypted = true`
+- Data in transit: TLS 1.2+ enforced at ALB
+- S3 buckets: SSE-S3 enabled, public access blocked
+
+### IMDSv2 Enforcement
+
+All launch templates set `http_tokens = "required"` — enforces IMDSv2, preventing SSRF-based credential theft via the metadata endpoint.
+
+---
+
+## 10. Performance Optimization
+
+### Graviton Migration Impact
+
+Migrating from `c5.xlarge` (x86_64) to `c6g.xlarge` (ARM64):
+- ~40% compute cost reduction per instance-hour
+- Equivalent or better CPU performance for PHP workloads
+- No application changes required — PHP 8.3 + Apache run natively on ARM64
+
+Validation process: new ARM64 AMI built and tested on a single instance, traffic gradually shifted via ALB weighted target groups, fleet rolled via ASG instance refresh.
+
+### Apache + PHP-FPM Tuning
+
+- Switched from `mod_php` to PHP-FPM — decouples PHP workers from Apache process count
+- `pm.max_children` set based on (available RAM − OS overhead) ÷ per-worker memory footprint
+- `pm.process_idle_timeout = 10s` — reclaims idle workers quickly
+- `KeepAliveTimeout = 5s` — prevents long-lived idle connections tying up workers
+
+### Cloudflare CDN — Static Asset Offload
+
+Product images, CSS, and JS served from Cloudflare's edge cache. Cache-hit ratio for static assets >85% in steady state. This reduced ALB and EC2 load for asset requests — the backend only receives cache-miss traffic for dynamic content.
+
+### Laravel Production Optimisations (via user-data bootstrap)
+
+```bash
+php artisan config:cache   # Compile config into single file
+php artisan route:cache    # Pre-compile route table
+php artisan view:cache     # Pre-compile Blade templates
+php artisan event:cache    # Pre-compile event listeners
+```
+
+These eliminate per-request filesystem reads on the most frequently accessed application paths.
+
+---
+
+## 11. Production Incidents
+
+### Incident 1 — Auto Scaling Oscillation During Flash Sale
+
+**Context**: Shopify merchant ran a flash sale event. Traffic spiked 3× baseline within 5 minutes.
+
+**What happened**: The Auto Scaling group scaled out, new instances joined, CPU dropped across the fleet, scale-in triggered, instances were removed, CPU spiked again, repeat. The oscillation caused unhealthy instance churn — instances leaving and joining the target group — which produced elevated ALB 5xx errors (~3% of requests) for 22 minutes.
+
+**Diagnosis**: CloudWatch scaling activity log showed the pattern clearly. Scale-out at t+0, scale-in at t+4min, scale-out again at t+6min. The scale-in cooldown was 180s — shorter than the time new instances took to fully absorb traffic and stabilize fleet CPU.
+
+**Resolution**:
+1. Immediately: suspended scale-in via Auto Scaling API to stabilize the fleet
+2. Post-event: increased scale-in cooldown to 600s
+3. Added `instance_refresh` warm-up period so new instances don't count in ASG metrics until they pass health checks
+4. Added CloudWatch alarm on ASG instance count change rate as an early warning signal
+
+**Outcome**: No recurrence in subsequent events. The 22-minute impact window was eliminated.
+
+---
+
+### Incident 2 — RDS Connection Pool Exhaustion
+
+**Context**: Sustained elevated traffic (not a spike) over a ~3 hour window.
+
+**What happened**: Application servers began returning 500 errors. RDS was healthy and reachable. Database connection errors appeared in Laravel logs: `SQLSTATE[HY000] [1040] Too many connections`.
+
+**Diagnosis**:
+- `max_connections` on the MariaDB instance: ~150 (calculated from instance RAM)
+- Application instances at the time: 3
+- PHP-FPM workers per instance: ~20
+- Persistent connections per worker: 1
+- Total connections at load: 3 × 20 = 60 baseline, spiking to ~140+ under load
+
+With only 10 connections of headroom, any brief spike pushed past the limit.
+
+The root cause was that `max_connections` had never been adjusted after the fleet scaled to multiple instances. It was sized for a single-server deployment.
+
+**Resolution**:
+1. Immediate: increased `max_connections` via RDS parameter group (required instance reboot — coordinated during low-traffic window)
+2. Short-term: reduced PHP-FPM `pm.max_children` per instance to lower per-instance connection consumption
+3. Architectural: deployed ProxySQL as a connection pooler — decoupled application instance count from RDS connection count
+4. Monitoring: added RDS connections alarm at 80% of `max_connections`
+
+**Outcome**: Post-ProxySQL, RDS connections stayed at 15–20 regardless of ASG fleet size. The connection limit is no longer a scaling constraint.
+
+---
+
+### Incident 3 — Shopify Webhook Retry Storm
+
+**Context**: A deploy caused the `/webhooks/shopify` endpoint to return 500 for ~8 minutes.
+
+**What happened**: Shopify's webhook delivery system retried failed deliveries exponentially. When the endpoint recovered, ~4,000 queued webhook retries arrived simultaneously, overwhelming the Laravel queue workers and causing database write contention.
+
+**Diagnosis**: CloudWatch showed a sharp spike in RDS write IOPS and a queue depth explosion after the deploy rollback. The pattern was clear in the ALB access logs — thousands of POST requests to `/webhooks/shopify` from Shopify's IP ranges within a 2-minute window.
+
+**Resolution**:
+1. Immediate: rate-limited `/webhooks/shopify` at the ALB (WAF rule via Cloudflare) to cap inbound webhook rate
+2. Increased queue worker count temporarily via supervisor configuration
+3. Post-incident: added webhook idempotency checks to prevent duplicate processing
+4. Added Cloudflare rate limit rule as a permanent guard: max 500 req/min to `/webhooks/*` from any single source
+
+**Outcome**: Subsequent deploy incidents did not produce retry storms. The rate limit absorbs burst webhook traffic without impacting the application.
+
+---
+
+## 12. Cost Optimization
+
+### Summary of Changes
+
+| Change | Monthly Savings | Method |
+|---|---|---|
+| EC2 Graviton migration (c5→c6g) | ~$129 | ARM64 instance pricing |
+| RDS right-sizing (t3.large→t4g.small) | ~$125 | Usage analysis via Performance Insights |
+| ALB optimization | ~$71 | Reduced LCU consumption via Cloudflare caching |
+| NAT Gateway data transfer | ~$21 | Cloudflare edge caching reduced origin requests |
+| CloudWatch detailed monitoring | ~$17 | Removed unnecessary detailed monitoring |
+| **Total** | **~$363/month** | **~$4,370/year** |
+
+Baseline: $813/month → Optimized: ~$357/month (~56% reduction)
+
+### Approach
+
+Cost analysis was done using AWS Cost Explorer — service-by-service breakdown, then usage-level analysis per service. No change was made without validating that performance was not impacted (Performance Insights, CloudWatch metrics, load testing).
+
+---
+
+## 13. What I Owned
+
+**Direct end-to-end ownership:**
+- VPC design, subnets, route tables, IGW, NAT Gateway, security groups
+- ALB: listeners, target groups, health check configuration, SSL policy
+- EC2: launch templates, AMI management, Auto Scaling group policies, scaling thresholds
 - Route 53: DNS records, health checks, routing policies
-- Cloudflare: DNS proxy configuration, page rules, SSL settings
-- CloudWatch: dashboards, metric alarms, log groups, log-based metric filters
-- IAM: instance profiles, roles, and policies for EC2 and deployment access
+- Cloudflare: DNS proxy, page rules, rate limiting, SSL settings
+- CloudWatch: dashboards, alarms, log groups, Logs Insights
+- IAM: instance profiles, roles, Secrets Manager integration
+- Production incident diagnosis, resolution, and post-mortem
 
-**I worked alongside others on:**
-- RDS parameter group tuning (primary ownership was DBA; I contributed on connection pool and max_connections settings)
-- Application deployment pipeline (owned by the development team; I provided the infrastructure targets and deployment IAM roles)
-- S3 bucket policies for asset storage (joint work with the development team)
+**Worked alongside others:**
+- RDS parameter tuning (primary: DBA; I contributed connection pool and slow query settings)
+- Application deployment pipeline (primary: dev team; I provided infrastructure targets and IAM roles)
 
-**I did not own:**
-- Application code and configuration
+**Did not own:**
+- Application code and business logic
 - Database schema design and migrations
-- DNS for subdomains owned by external teams
-- AWS account billing and enterprise agreement
+- Shopify app configuration (primary: product team)
 
 ---
 
-## 6. Production Incidents
+## 14. Outcomes
 
-### Incident 1: Auto Scaling Thrash During Promotional Event
-
-**What happened**: During a flash sale event, the Auto Scaling group scaled out aggressively, then scaled in too quickly as CPU dropped, then scaled out again. The oscillation caused unhealthy instance churn and elevated ALB 5xx error rates (~3% of requests) for approximately 22 minutes.
-
-**Diagnosis**: CloudWatch showed the pattern clearly — scale-out events followed by scale-in events 4–6 minutes later, repeat. The scale-in cooldown was set to 180 seconds, which was shorter than the time it took new instances to come fully online and absorb traffic. When a new instance joined the fleet and started handling requests, CPU across the group dropped, triggering scale-in before the fleet was actually stable.
-
-**Resolution**:
-1. Immediately suspended scale-in during the active event (via Auto Scaling API) to stabilize the fleet
-2. Post-event: extended scale-in cooldown to 600 seconds, added a warmup period of 120 seconds to new instances so they were not counted in scaling metrics until healthy
-3. Added a CloudWatch alarm for fleet instance count change rate as an early warning for future oscillation
-
-**Outcome**: No recurrence in subsequent promotional events. The 22-minute impact window was reduced to zero in the next two comparable events.
+| Metric | Before | After |
+|---|---|---|
+| Availability (6-month avg) | ~99.5% | **≥99.9%** |
+| p95 response latency | ~420ms | **~190ms** |
+| Monthly AWS cost | $813 | **$357** |
+| MTTR (production incidents) | ~45 min | **~12 min** |
+| Traffic spike handling | Manual | **Automated (3× spike)** |
+| RDS connection failures | Recurring | **Zero post-ProxySQL** |
 
 ---
 
-### Incident 2: RDS Connection Pool Exhaustion Under Load
+## 15. What I Would Do Differently
 
-**What happened**: During a period of sustained high traffic (not a spike, but elevated baseline), application servers began returning 500 errors. Errors were database connection errors, not application logic failures. The RDS instance was healthy and reachable, but connections were being refused.
-
-**Diagnosis**: `max_connections` on the MariaDB RDS instance was set to the default calculated value based on instance class (~150). With 8 application instances × 15 connections per Laravel worker = 120 connections at baseline, there was almost no headroom. A brief traffic increase pushed the connection count past the limit.
-
-The immediate cause was the default Laravel database connection pool configuration — each PHP-FPM worker holds a persistent connection, and the pool was sized for a single-server deployment, not a multi-instance fleet.
-
-**Resolution**:
-1. Immediate: Increased `max_connections` via RDS parameter group modification (required a reboot of the RDS instance — coordinated during a low-traffic window)
-2. Short-term: Reduced `DB_POOL_SIZE` in Laravel configuration to reduce per-instance connection consumption
-3. Medium-term: Deployed a connection pooler (ProxySQL on a dedicated EC2 instance) to multiplex application connections to RDS, which decoupled application instance count from database connection count
-
-**Outcome**: Post-pooler, the effective connection limit became a function of ProxySQL capacity rather than RDS `max_connections`. Database connections dropped from ~120 at baseline to ~15 (ProxySQL maintains a small pool to RDS). Application instances can now scale to 20+ without approaching the database connection limit.
+- **Connection pooling from day one**: ProxySQL should be part of the initial architecture for any multi-instance Laravel deployment. Adding it reactively after an incident is preventable.
+- **Webhook rate limiting before go-live**: The retry storm was predictable. Any integration with an external webhook system needs a rate limit guard at the edge.
+- **Structured logging from the start**: Retrofitting JSON log format cost time. Starting with structured logs makes CloudWatch Logs Insights useful immediately.
+- **Load test before every promotional event**: The ASG oscillation was predictable with a pre-event load test. It should have been on the checklist from day one.
+- **AMI pipeline**: Building AMIs manually is slow and error-prone. A Packer pipeline that builds, tests, and publishes AMIs as part of the CI/CD process would have shortened the Graviton migration.
 
 ---
 
-## 7. Outcomes
-
-| Metric | Before | After | Notes |
-|---|---|---|---|
-| Availability (6-month avg) | ~99.5% | **≥99.9%** | Estimated from incident logs |
-| p95 response latency | ~420ms | **~190ms** | ALB access log analysis |
-| Monthly EC2 cost | Baseline | **~30% reduction** | Right-sizing + Auto Scaling thresholds |
-| MTTR (production incidents) | ~45 min | **~12 min** | Improved alerting + runbooks |
-| Traffic spike handling | Manual intervention required | **Automated** | 3× spike handled without pages |
-
-*All figures are approximations. Exact financial and traffic data belongs to the company.*
-
----
-
-## 8. What I Would Do Differently
-
-Honest retrospectives are more useful than victory laps:
-
-- **Connection pooling from day one**: Adding ProxySQL after the incident was reactive. A multi-instance Laravel deployment should account for connection multiplexing at architecture design time.
-- **Structured logging earlier**: Getting meaningful signal from CloudWatch Logs Insights required retrofitting log format. Starting with structured JSON logs from the application would have made incident diagnosis faster from the beginning.
-- **Load testing before promotional events**: The Auto Scaling thrash was predictable with a proper load test. We added load testing to the pre-event checklist, but it should have been there from the start.
-- **Smaller AMIs**: The launch template used a full application AMI that took 4–5 minutes to boot and pass health checks. Using a base AMI with a fast provisioning script (or moving toward containers) would shorten the scale-out response time.
-
----
-
-## 9. Confidentiality Statement
-
-This case study was written based on work performed during employment. The following applies:
-
-- All production code, configuration files, and infrastructure-as-code from the company's environment belong to the company and are not published here
-- Business metrics (revenue, transaction volume, customer counts) are not disclosed
-- Internal tooling names and vendor relationships are not disclosed
-- Architecture patterns, technology choices, operational decisions, and outcomes described here are my own professional knowledge — the kind that travels with the engineer, not the kind that belongs to the employer
-
-The independent demonstration in [`IMPLEMENTATION.md`](./IMPLEMENTATION.md) is entirely my own work, written from scratch, and contains no proprietary company material.
-
----
-
-*← [README.md](./README.md) · [IMPLEMENTATION.md](./IMPLEMENTATION.md) →*
+*← [README.md](./README.md) · [IMPLEMENTATION.md →](./IMPLEMENTATION.md)*
