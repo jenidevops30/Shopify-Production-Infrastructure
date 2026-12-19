@@ -64,9 +64,13 @@ variable "db_password" {
 }
 
 variable "db_secret_arn" {
-  description = "Secrets Manager ARN for DB credentials (for EC2 IAM policy)"
+  description = "Required Secrets Manager ARN containing the database password"
   type        = string
-  default     = ""
+
+  validation {
+    condition     = can(regex("^arn:[^:]+:secretsmanager:", var.db_secret_arn))
+    error_message = "db_secret_arn must be a Secrets Manager ARN."
+  }
 }
 
 variable "certificate_arn" {
