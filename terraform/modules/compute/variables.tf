@@ -97,10 +97,9 @@ variable "db_username" {
   type        = string
 }
 
-variable "db_password" {
-  description = "DB password passed to user-data (source from Secrets Manager at call-site)"
+variable "db_secret_arn" {
+  description = "ARN of the Secrets Manager secret containing the database password"
   type        = string
-  sensitive   = true
 }
 
 variable "app_env" {
