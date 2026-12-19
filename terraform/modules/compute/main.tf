@@ -35,8 +35,8 @@ resource "aws_launch_template" "this" {
   user_data = base64encode(templatefile("${path.module}/user-data.sh.tpl", {
     db_host     = var.db_host
     db_name     = var.db_name
-    db_username = var.db_username
-    db_password = var.db_password
+    db_username   = var.db_username
+    db_secret_arn = var.db_secret_arn
     app_env     = var.app_env
     app_url     = var.app_url
   }))
