@@ -86,7 +86,7 @@ module "compute" {
   db_host                   = module.database.address
   db_name                   = var.db_name
   db_username               = var.db_username
-  db_password               = var.db_password
+  db_secret_arn = var.db_secret_arn
   app_env                   = "development"
   app_url                   = "http://${module.alb.alb_dns_name}"
   tags                      = local.common_tags

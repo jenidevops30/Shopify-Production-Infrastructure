@@ -114,7 +114,7 @@ module "compute" {
   db_host               = module.database.address
   db_name               = var.db_name
   db_username           = var.db_username
-  db_password           = var.db_password
+  db_secret_arn = var.db_secret_arn
   app_env               = "staginguction"
   app_url               = var.app_url
   tags                  = local.common_tags
